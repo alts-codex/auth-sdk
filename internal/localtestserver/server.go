@@ -188,13 +188,22 @@ func (a *App) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		_, _ = http.Post(target, "application/json", strings.NewReader("{}"))
 	}(callbackURL.String())
 
-	// 실서버 authorize 성공 응답은 {success, message, data: <jwt>} 형태다
-	// (근거: OAUTH oauth_meta.controller.ts authorize — res.json({success: true, message, data: token})).
+	// 실서버 authorize 성공 응답은 message 에 문자열이 아니라 슬롯 처리 결과 "객체" 를 싣는다
+	// (근거: OAUTH oauth_meta.controller.ts:225 res.json({success: true, message: result[0], data: token})
+	// — result[0] 는 repository Authorize 의 result_process 객체다).
+	// mock 이 여기를 문자열로 두었던 탓에 프로덕션의 객체 message 파싱 실패를 잡지 못했다.
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success": true,
-		"message": "authorized",
-		"data":    "local-jwt",
+		"message": map[string]any{
+			"res":            true,
+			"status_code":    11,
+			"status_msg":     "완전히_확정된_기존슬롯",
+			"account_num":    1,
+			"transfer_count": 0,
+			"created_at":     "2026-08-19T00:00:00.000Z",
+		},
+		"data": "local-jwt",
 	})
 }
 

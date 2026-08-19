@@ -93,7 +93,19 @@ func TestGetSlotInfoUsesResponseTypeAndResolvesAfterCallback(t *testing.T) {
 				t.Errorf("Authorization header = %q, want %q", got, want)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			// 실서버 성공 응답은 message 에 슬롯 처리 결과 객체를 싣는다.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"message": map[string]any{
+					"res":            true,
+					"status_code":    11,
+					"status_msg":     "완전히_확정된_기존슬롯",
+					"account_num":    1,
+					"transfer_count": 0,
+					"created_at":     "2026-08-19T00:00:00.000Z",
+				},
+				"data": "jwt-123",
+			})
 		case "/v1/oauth-meta/get_token":
 			defer r.Body.Close()
 			var payload map[string]any
@@ -481,6 +493,163 @@ func TestAuthorizeSurfacesStringCodeAndMessage(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "EXPIRED_TOKEN") {
 		t.Fatalf("error should carry the authorize code, got %q", err)
+	}
+}
+
+// 프로덕션 사이드카 500 회귀 테스트.
+// authorize 성공 응답의 message 는 문자열이 아니라 슬롯 처리 결과 객체다.
+// v0.1.1 은 이 필드를 string 으로 선언해
+// "json: cannot unmarshal object into Go struct field authorizeResponse.message of type string"
+// 로 로그인 전 구간이 깨졌다.
+func TestAuthorizeAcceptsObjectMessage(t *testing.T) {
+	t.Parallel()
+
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/oauth-meta/authorize":
+			redirectURI := r.URL.Query().Get("redirect_uri")
+			state := r.URL.Query().Get("state")
+			go func() {
+				_, _ = http.Post(redirectURI+"?state="+url.QueryEscape(state)+"&success=1&code=obj-code", "application/json", strings.NewReader("{}"))
+			}()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"message": map[string]any{
+					"res":            true,
+					"status_code":    22,
+					"status_msg":     "최초계정생성-SCOPE동의필요",
+					"account_num":    1,
+					"transfer_count": 0,
+					"created_at":     "2026-08-19T00:00:00.000Z",
+				},
+				"data": "jwt-object-message",
+			})
+		case "/v1/oauth-meta/get_token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    1,
+				"msg":     "Token 발급",
+				"data": []map[string]any{{
+					"code":            "obj-code",
+					"access_token":    "obj-access-token",
+					"id":              1755590400000123,
+					"content_address": "0xobj",
+					"token_nickname":  "NONAME",
+					"tr_cnt":          0,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer authServer.Close()
+
+	backend, err := NewBackend(BackendConfig{
+		AuthServerURL: authServer.URL,
+		ClientID:      "client-123",
+		ClientSecret:  "secret-456",
+		RedirectURI:   "http://127.0.0.1:19998/callback",
+	})
+	if err != nil {
+		t.Fatalf("NewBackend returned error: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/callback", backend.HandleCallback)
+	callbackServer := httptest.NewServer(mux)
+	defer callbackServer.Close()
+
+	backend.redirectURI = callbackServer.URL + "/callback"
+
+	slot, err := backend.GetSlotInfo(context.Background(), "jwt-obj", AuthorizeOptions{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("GetSlotInfo returned error: %v", err)
+	}
+	if got, want := slot.ID, "1755590400000123"; got != want {
+		t.Fatalf("slot.ID = %q, want %q", got, want)
+	}
+	if got, want := slot.AccessToken, "obj-access-token"; got != want {
+		t.Fatalf("slot.AccessToken = %q, want %q", got, want)
+	}
+}
+
+// success:true 인데 message 가 boolean false 인 경로는 콜백이 오지 않는다.
+// 타임아웃까지 기다리지 않고 즉시 실패해야 한다.
+func TestAuthorizeRejectsFalseMessage(t *testing.T) {
+	t.Parallel()
+
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"message": false,
+			"data":    "jwt-123",
+		})
+	}))
+	defer authServer.Close()
+
+	backend, err := NewBackend(BackendConfig{
+		AuthServerURL: authServer.URL,
+		ClientID:      "client-123",
+		ClientSecret:  "secret-456",
+		RedirectURI:   "https://app.example.com/getinfo",
+	})
+	if err != nil {
+		t.Fatalf("NewBackend returned error: %v", err)
+	}
+
+	start := time.Now()
+	_, err = backend.GetSlotInfo(context.Background(), "jwt-123", AuthorizeOptions{Timeout: 30 * time.Second})
+	if err == nil {
+		t.Fatal("GetSlotInfo should fail when the server returns message:false")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("should fail fast instead of waiting for the callback timeout, took %v", elapsed)
+	}
+	if !strings.Contains(err.Error(), "rejected by server") {
+		t.Fatalf("error should explain the server rejection, got %q", err)
+	}
+}
+
+// message 가 객체로 온 실패 응답에서는 status_msg 를 사유로 노출해야 한다.
+func TestAuthorizeSurfacesObjectStatusMsgOnFailure(t *testing.T) {
+	t.Parallel()
+
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"code":    "AUTHORIZE_ERROR",
+			"message": map[string]any{
+				"res":         false,
+				"status_code": 99,
+				"status_msg":  "슬롯_검증_실패",
+			},
+		})
+	}))
+	defer authServer.Close()
+
+	backend, err := NewBackend(BackendConfig{
+		AuthServerURL: authServer.URL,
+		ClientID:      "client-123",
+		ClientSecret:  "secret-456",
+		RedirectURI:   "https://app.example.com/getinfo",
+	})
+	if err != nil {
+		t.Fatalf("NewBackend returned error: %v", err)
+	}
+
+	_, err = backend.GetSlotInfo(context.Background(), "jwt-123", AuthorizeOptions{Timeout: time.Second})
+	if err == nil {
+		t.Fatal("GetSlotInfo should fail when authorize returns success:false")
+	}
+	if !strings.Contains(err.Error(), "AUTHORIZE_ERROR") {
+		t.Fatalf("error should carry the authorize code, got %q", err)
+	}
+	if !strings.Contains(err.Error(), "슬롯_검증_실패") {
+		t.Fatalf("error should carry status_msg as the reason, got %q", err)
 	}
 }
 

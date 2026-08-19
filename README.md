@@ -278,7 +278,8 @@ Runs the full chain. Returns the user's `SlotInfo` or an error in one of these s
 
 - `context.Canceled` / `context.DeadlineExceeded` — caller-supplied `ctx` was cancelled
 - `authorize callback timeout` — `opts.Timeout` (or default 15s) elapsed
-- `authorize failed (CODE)` / `authorize failed: msg` — DeOAuth `/authorize` returned `success: false`
+- `authorize failed (CODE): reason` — DeOAuth `/authorize` returned `success: false` (`EXPIRED_TOKEN`, `AUTHORIZE_ERROR`)
+- `authorize rejected by server (client_id/redirect_uri validation failed)` — `/authorize` returned `success: true` but `message: false`, meaning no callback will ever arrive; the SDK fails immediately instead of waiting out the timeout
 - `authorize callback rejected (code: ...)` — DeOAuth callback arrived with `success != "1"`
 - `token exchange failed (code N): msg` — `get_token` returned an error envelope (`410` unknown client, `510` code expired, `570` unregistered code)
 - `shutdown` — `Shutdown()` was called while this request was pending
@@ -329,6 +330,8 @@ type TokenSet struct {
 ```
 
 Use `SlotInfo.ID` as your stable user identifier (DB primary key).
+
+`/authorize` does **not** use that envelope — the controller builds its response by hand, so its shape differs in three ways worth knowing. Its `code` is a string (`EXPIRED_TOKEN`, `AUTHORIZE_ERROR`) rather than a number. Its `message` is a string only on failure; on success it carries a slot-processing **object** (`{res, status_code, status_msg, account_num, transfer_count, created_at}`), and on one server-side path it is the bare boolean `false`. And its `data` is the JWT string, not an array. The SDK absorbs all three `message` shapes and uses `status_msg` as the human-readable reason when one is present.
 
 The auth server wraps every `get_token` response in a shared envelope — `{"success": bool, "code": <number>, "msg": string, "data": [ ... ]}` — and `SlotInfo` is `data[0]`. Note that the envelope's numeric `code` (a status code such as `410`/`510`/`570`) is a different value from `SlotInfo.Code` (the authorization code you just exchanged). `SlotInfo.ID` is normalized to a string: the server sends it as a JSON number when a slot is first issued and as a string on later exchanges, and the SDK preserves the exact digits either way so a 19-digit handle ID never loses precision.
 

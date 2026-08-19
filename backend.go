@@ -57,15 +57,31 @@ type callbackResult struct {
 	err  error
 }
 
-// authorizeResponse는 /v1/oauth-meta/authorize 의 JSON 응답이다.
-// 성공은 {success: true, message, data}, 실패는 {success: false, code: "EXPIRED_TOKEN"|"AUTHORIZE_ERROR", message}
-// 형태이므로 여기의 code 는 봉투 code(숫자)와 달리 문자열이다
+// authorizeResponse는 /v1/oauth-meta/authorize 의 JSON 응답이다. get_token 과 달리
+// 공통 봉투(return_init_data)를 쓰지 않고 컨트롤러가 res.json() 으로 직접 만든다
 // (근거: OAUTH src/oauth_meta/oauth_meta.controller.ts authorize).
+//
+//	성공 : {success: true,  message: <object|false>, data: <jwt string>}
+//	실패 : {success: false, code: "EXPIRED_TOKEN"|"AUTHORIZE_ERROR", message: <string>}
+//
+// 그래서 code 는 봉투 code(숫자)와 달리 문자열이고, message 는 경로에 따라
+// string·object·false 로 모양이 바뀐다. authorizeMessage 가 이를 흡수한다.
 type authorizeResponse struct {
-	Success bool       `json:"success"`
-	Code    flexString `json:"code"`
-	Msg     string     `json:"msg"`
-	Message string     `json:"message"`
+	Success bool             `json:"success"`
+	Code    flexString       `json:"code"`
+	Msg     string           `json:"msg"`
+	Message authorizeMessage `json:"message"`
+	// Data는 성공 시 JWT 문자열이다. SDK 는 쓰지 않지만, 모양이 바뀌어도
+	// 디코딩이 깨지지 않도록 RawMessage 로 받아 둔다.
+	Data json.RawMessage `json:"data"`
+}
+
+// failureReason은 실패 응답에서 사람이 읽을 사유를 고른다.
+func (r authorizeResponse) failureReason() string {
+	if reason := r.Message.Reason(); reason != "" {
+		return reason
+	}
+	return r.Msg
 }
 
 type refreshResponse struct {
@@ -369,17 +385,26 @@ func (b *Backend) authorize(ctx context.Context, jwt, state string) error {
 		return err
 	}
 	if !payload.Success {
-		if payload.Code != "" {
+		reason := payload.failureReason()
+		switch {
+		case payload.Code != "" && reason != "":
+			return fmt.Errorf("authorize failed (%s): %s", payload.Code, reason)
+		case payload.Code != "":
 			return fmt.Errorf("authorize failed (%s)", payload.Code)
-		}
-		// 실서버 오류 응답은 msg 가 아니라 message 로 사유를 내려준다.
-		if payload.Message != "" {
-			return fmt.Errorf("authorize failed: %s", payload.Message)
-		}
-		if payload.Msg != "" {
-			return fmt.Errorf("authorize failed: %s", payload.Msg)
+		case reason != "":
+			return fmt.Errorf("authorize failed: %s", reason)
 		}
 		return fmt.Errorf("authorize failed")
+	}
+
+	// success 가 true 인데 message 가 false 로 오는 경로가 있다. 컨트롤러는 리포지토리
+	// 검증 실패를 result[0].res === false 로 걸러내려 하지만, 실패 시 res_obj[0] 는
+	// 객체가 아니라 boolean false 라서 false.res 가 undefined 가 되고 성공 분기로 새어 나간다.
+	// 이때 콜백은 URL 이 아닌 오류 객체로 axios.post 되어 끝내 도착하지 않으므로,
+	// 타임아웃까지 기다리지 말고 즉시 실패시킨다
+	// (근거: OAUTH oauth_meta.controller.ts:195 + repository Authorize 의 검증 실패 분기).
+	if payload.Message.OK != nil && !*payload.Message.OK {
+		return fmt.Errorf("authorize rejected by server (client_id/redirect_uri validation failed)")
 	}
 
 	return nil
