@@ -188,8 +188,14 @@ func (a *App) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		_, _ = http.Post(target, "application/json", strings.NewReader("{}"))
 	}(callbackURL.String())
 
+	// 실서버 authorize 성공 응답은 {success, message, data: <jwt>} 형태다
+	// (근거: OAUTH oauth_meta.controller.ts authorize — res.json({success: true, message, data: token})).
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": true,
+		"message": "authorized",
+		"data":    "local-jwt",
+	})
 }
 
 func (a *App) handleGetToken(w http.ResponseWriter, r *http.Request) {
@@ -213,15 +219,22 @@ func (a *App) handleGetToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "code required", http.StatusBadRequest)
 		return
 	}
+	// 실서버 공통 응답 봉투를 그대로 흉내낸다. 봉투 code 는 숫자이고,
+	// data[0].id 는 신규 발급 경로의 handleId(19자리 숫자)다
+	// (근거: OAUTH util.process.ts return_init_data + GenToken_code).
+	// mock 이 이 계약과 어긋나 있던 탓에 봉투 code 파싱 버그를 로컬 테스트로 잡지 못했다.
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": true,
+		"code":    1,
+		"msg":     "Token 발급",
 		"data": []map[string]any{{
-			"id":              "local-slot",
+			"code":            code,
 			"access_token":    "local-access-token",
+			"id":              1755590400000123,
 			"content_address": "0xlocal",
 			"token_nickname":  "local-test-slot",
 			"tr_cnt":          1,
-			"code":            code,
 		}},
 	})
 }

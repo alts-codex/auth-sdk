@@ -112,6 +112,9 @@ func TestGetSlotInfoUsesResponseTypeAndResolvesAfterCallback(t *testing.T) {
 
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    1,
+				"msg":     "Token 기발급 보넴",
 				"data": []map[string]any{{
 					"id":              "slot-1",
 					"access_token":    "slot-token",
@@ -298,6 +301,9 @@ func TestHandleCallbackUsesDetachedContextForExchange(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    1,
+				"msg":     "Token 발급",
 				"data": []map[string]any{{
 					"id":              "slot-detached",
 					"access_token":    "detached-access-token",
@@ -336,6 +342,145 @@ func TestHandleCallbackUsesDetachedContextForExchange(t *testing.T) {
 	}
 	if got, want := slot.ID, "slot-detached"; got != want {
 		t.Fatalf("slot.ID = %q, want %q", got, want)
+	}
+}
+
+// 실서버(A서버 OAUTH) 봉투 파싱 회귀 테스트.
+// 봉투 code 는 숫자이고, data[0].id 는 신규 발급 경로에서 숫자(handleId),
+// 기발급 경로에서는 TypeORM 이 bigint 를 직렬화한 문자열로 내려온다.
+// 두 경우 모두 SlotInfo.ID(string)로 손실 없이 매핑돼야 한다.
+func TestExchangeCodeParsesRealServerEnvelope(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		id     any
+		wantID string
+	}{
+		// 신규 발급 경로: generateHandleId() 가 만든 19자리 JS number 가 그대로 직렬화된다.
+		{name: "새 토큰 발급 - 숫자 handleId", id: json.RawMessage("1755590400000123"), wantID: "1755590400000123"},
+		// 기발급 경로: metaData.handleId(MySQL bigint)를 TypeORM 이 문자열로 준다.
+		{name: "기발급 토큰 - 문자열 handleId", id: "1755590400000123", wantID: "1755590400000123"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"code":    1,
+					"msg":     "Token 발급",
+					"data": []map[string]any{{
+						"code":            "code-789",
+						"access_token":    "real-access-token",
+						"id":              tc.id,
+						"content_address": "0xreal",
+						"token_nickname":  "NONAME",
+						"tr_cnt":          0,
+					}},
+				})
+			}))
+			defer server.Close()
+
+			backend, err := NewBackend(BackendConfig{
+				AuthServerURL: server.URL,
+				ClientID:      "client-123",
+				ClientSecret:  "secret-456",
+				RedirectURI:   "https://app.example.com/getinfo",
+			})
+			if err != nil {
+				t.Fatalf("NewBackend returned error: %v", err)
+			}
+
+			slot, err := backend.ExchangeCode(context.Background(), "code-789")
+			if err != nil {
+				t.Fatalf("ExchangeCode returned error: %v", err)
+			}
+
+			if got, want := slot.ID, tc.wantID; got != want {
+				t.Fatalf("slot.ID = %q, want %q", got, want)
+			}
+			if got, want := slot.AccessToken, "real-access-token"; got != want {
+				t.Fatalf("slot.AccessToken = %q, want %q", got, want)
+			}
+			if got, want := slot.Code, "code-789"; got != want {
+				t.Fatalf("slot.Code = %q, want %q", got, want)
+			}
+			if got, want := slot.ContentAddress, "0xreal"; got != want {
+				t.Fatalf("slot.ContentAddress = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// 오류 봉투(success:false, 숫자 code, 빈 data)는 빈 SlotInfo 가 아니라 error 로 나와야 한다.
+func TestExchangeCodeReturnsErrorForFailureEnvelope(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"code":    570,
+			"msg":     "등록되지않은 코드",
+			"data":    []map[string]any{},
+		})
+	}))
+	defer server.Close()
+
+	backend, err := NewBackend(BackendConfig{
+		AuthServerURL: server.URL,
+		ClientID:      "client-123",
+		ClientSecret:  "secret-456",
+		RedirectURI:   "https://app.example.com/getinfo",
+	})
+	if err != nil {
+		t.Fatalf("NewBackend returned error: %v", err)
+	}
+
+	_, err = backend.ExchangeCode(context.Background(), "code-789")
+	if err == nil {
+		t.Fatal("ExchangeCode should fail on an error envelope")
+	}
+	if !strings.Contains(err.Error(), "570") {
+		t.Fatalf("error should carry the server code 570, got %q", err)
+	}
+	if !strings.Contains(err.Error(), "등록되지않은 코드") {
+		t.Fatalf("error should carry the server msg, got %q", err)
+	}
+}
+
+// authorize 실패 응답의 code 는 문자열이므로 봉투 code(숫자)와 다르게 다뤄져야 한다.
+func TestAuthorizeSurfacesStringCodeAndMessage(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"code":    "EXPIRED_TOKEN",
+			"message": "만료된 토큰",
+		})
+	}))
+	defer server.Close()
+
+	backend, err := NewBackend(BackendConfig{
+		AuthServerURL: server.URL,
+		ClientID:      "client-123",
+		ClientSecret:  "secret-456",
+		RedirectURI:   "https://app.example.com/getinfo",
+	})
+	if err != nil {
+		t.Fatalf("NewBackend returned error: %v", err)
+	}
+
+	_, err = backend.GetSlotInfo(context.Background(), "jwt-expired", AuthorizeOptions{Timeout: time.Second})
+	if err == nil {
+		t.Fatal("GetSlotInfo should fail when authorize rejects the JWT")
+	}
+	if !strings.Contains(err.Error(), "EXPIRED_TOKEN") {
+		t.Fatalf("error should carry the authorize code, got %q", err)
 	}
 }
 

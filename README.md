@@ -280,6 +280,7 @@ Runs the full chain. Returns the user's `SlotInfo` or an error in one of these s
 - `authorize callback timeout` — `opts.Timeout` (or default 15s) elapsed
 - `authorize failed (CODE)` / `authorize failed: msg` — DeOAuth `/authorize` returned `success: false`
 - `authorize callback rejected (code: ...)` — DeOAuth callback arrived with `success != "1"`
+- `token exchange failed (code N): msg` — `get_token` returned an error envelope (`410` unknown client, `510` code expired, `570` unregistered code)
 - `shutdown` — `Shutdown()` was called while this request was pending
 
 #### `(*Backend).HandleCallback`
@@ -328,6 +329,8 @@ type TokenSet struct {
 ```
 
 Use `SlotInfo.ID` as your stable user identifier (DB primary key).
+
+The auth server wraps every `get_token` response in a shared envelope — `{"success": bool, "code": <number>, "msg": string, "data": [ ... ]}` — and `SlotInfo` is `data[0]`. Note that the envelope's numeric `code` (a status code such as `410`/`510`/`570`) is a different value from `SlotInfo.Code` (the authorization code you just exchanged). `SlotInfo.ID` is normalized to a string: the server sends it as a JSON number when a slot is first issued and as a string on later exchanges, and the SDK preserves the exact digits either way so a 19-digit handle ID never loses precision.
 
 ---
 
@@ -478,8 +481,12 @@ authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r 
     case "/v1/oauth-meta/authorize":
         _ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
     case "/v1/oauth-meta/get_token":
+        // Mirror the real server envelope: numeric `code`, slot payload in `data[0]`.
         _ = json.NewEncoder(w).Encode(map[string]any{
-            "data": []map[string]any{{"id": "slot-1", "access_token": "t"}},
+            "success": true,
+            "code":    1,
+            "msg":     "Token 발급",
+            "data":    []map[string]any{{"id": 1755590400000123, "access_token": "t"}},
         })
     }
 }))

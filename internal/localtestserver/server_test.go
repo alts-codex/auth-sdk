@@ -100,7 +100,8 @@ func TestLoginRouteCompletesMockedAuthFlow(t *testing.T) {
 		t.Fatalf("decode response: %v", err)
 	}
 
-	if got, want := slot.ID, "local-slot"; got != want {
+	// mock 이 숫자 handleId 를 내려줘도 SlotInfo.ID 는 문자열로 보존돼야 한다.
+	if got, want := slot.ID, "1755590400000123"; got != want {
 		t.Fatalf("slot.ID = %q, want %q", got, want)
 	}
 	if got, want := slot.AccessToken, "local-access-token"; got != want {

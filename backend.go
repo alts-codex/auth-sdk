@@ -57,29 +57,59 @@ type callbackResult struct {
 	err  error
 }
 
+// authorizeResponse는 /v1/oauth-meta/authorize 의 JSON 응답이다.
+// 성공은 {success: true, message, data}, 실패는 {success: false, code: "EXPIRED_TOKEN"|"AUTHORIZE_ERROR", message}
+// 형태이므로 여기의 code 는 봉투 code(숫자)와 달리 문자열이다
+// (근거: OAUTH src/oauth_meta/oauth_meta.controller.ts authorize).
 type authorizeResponse struct {
-	Success bool   `json:"success"`
-	Code    string `json:"code"`
-	Msg     string `json:"msg"`
+	Success bool       `json:"success"`
+	Code    flexString `json:"code"`
+	Msg     string     `json:"msg"`
+	Message string     `json:"message"`
 }
 
 type refreshResponse struct {
-	Success      bool   `json:"success"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	Code         string `json:"code"`
-	Message      string `json:"message"`
+	Success      bool       `json:"success"`
+	AccessToken  string     `json:"access_token"`
+	RefreshToken string     `json:"refresh_token"`
+	Code         flexString `json:"code"`
+	Message      string     `json:"message"`
 }
 
+// tokenEnvelope는 A서버(OAUTH)의 공통 응답 봉투다.
+// {"success": bool, "code": number, "msg": string, "data": [...]}
+// (근거: OAUTH src/utils/util.process.ts return_init_data — code 는 number 인자로 채워진다).
+//
+// 주의: 봉투의 code(410·510·570 같은 숫자 상태코드)와 data[0].code(교환한 인가 코드 문자열)는
+// 이름만 같을 뿐 서로 다른 값이다. 예전 구현은 이 둘을 한 struct 에 섞어 봉투 code 를 string 으로
+// 선언했고, 실서버의 숫자 code 에서 unmarshal 이 깨졌다.
 type tokenEnvelope struct {
-	Data []SlotInfo `json:"data"`
+	Success bool          `json:"success"`
+	Code    flexString    `json:"code"`
+	Msg     string        `json:"msg"`
+	Data    []slotPayload `json:"data"`
+}
 
-	ID             string `json:"id"`
-	AccessToken    string `json:"access_token"`
-	ContentAddress string `json:"content_address"`
-	TokenNickname  string `json:"token_nickname"`
-	TRCnt          int    `json:"tr_cnt"`
-	Code           string `json:"code"`
+// slotPayload는 get_token 성공 응답의 data[0] 원본이다.
+// (근거: OAUTH GenToken_code 의 token_data — code·access_token·id·content_address·token_nickname·tr_cnt).
+type slotPayload struct {
+	ID             flexString `json:"id"`
+	AccessToken    string     `json:"access_token"`
+	ContentAddress string     `json:"content_address"`
+	TokenNickname  string     `json:"token_nickname"`
+	TRCnt          int        `json:"tr_cnt"`
+	Code           string     `json:"code"`
+}
+
+func (s slotPayload) toSlotInfo() SlotInfo {
+	return SlotInfo{
+		ID:             s.ID.String(),
+		AccessToken:    s.AccessToken,
+		ContentAddress: s.ContentAddress,
+		TokenNickname:  s.TokenNickname,
+		TRCnt:          s.TRCnt,
+		Code:           s.Code,
+	}
 }
 
 // NewBackend creates a backend SDK instance with validated configuration.
@@ -217,18 +247,17 @@ func (b *Backend) ExchangeCode(ctx context.Context, code string) (SlotInfo, erro
 		return SlotInfo{}, err
 	}
 
-	if len(response.Data) > 0 {
-		return response.Data[0], nil
+	// data 가 비어 있으면 A서버가 오류 봉투를 내려준 것이다(존재하지 않는 client_id 410,
+	// 코드 유효시간 초과 510, 등록되지 않은 코드 570 등). 성공 봉투는 항상 data[0] 를 담는다
+	// (근거: OAUTH oauth_meta.service.ts get_token_method — data.length === 0 이면 오류 그대로 반환).
+	if !response.Success || len(response.Data) == 0 {
+		if response.Msg != "" {
+			return SlotInfo{}, fmt.Errorf("token exchange failed (code %s): %s", response.Code, response.Msg)
+		}
+		return SlotInfo{}, fmt.Errorf("token exchange failed (code %s)", response.Code)
 	}
 
-	return SlotInfo{
-		ID:             response.ID,
-		AccessToken:    response.AccessToken,
-		ContentAddress: response.ContentAddress,
-		TokenNickname:  response.TokenNickname,
-		TRCnt:          response.TRCnt,
-		Code:           response.Code,
-	}, nil
+	return response.Data[0].toSlotInfo(), nil
 }
 
 // RefreshTokens calls the refresh endpoint as a server-side API.
@@ -260,7 +289,7 @@ func (b *Backend) RefreshTokens(ctx context.Context, opts RefreshOptions) (Token
 	return TokenSet{
 		AccessToken:  response.AccessToken,
 		RefreshToken: response.RefreshToken,
-		Code:         response.Code,
+		Code:         response.Code.String(),
 	}, nil
 }
 
@@ -342,6 +371,10 @@ func (b *Backend) authorize(ctx context.Context, jwt, state string) error {
 	if !payload.Success {
 		if payload.Code != "" {
 			return fmt.Errorf("authorize failed (%s)", payload.Code)
+		}
+		// 실서버 오류 응답은 msg 가 아니라 message 로 사유를 내려준다.
+		if payload.Message != "" {
+			return fmt.Errorf("authorize failed: %s", payload.Message)
 		}
 		if payload.Msg != "" {
 			return fmt.Errorf("authorize failed: %s", payload.Msg)
